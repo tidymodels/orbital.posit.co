@@ -1,0 +1,184 @@
+---
+title: "Parallel tree evaluation in databases"
+description: >
+  Use the separate_trees option to enable parallel evaluation of tree
+  ensembles and avoid expression depth limits in databases.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+library(tidymodels)
+tidymodels_prefer()
+
+set.seed(1234)
+sim <- modeldata::sim_regression(500)
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+```
+
+Tree ensemble models like XGBoost, LightGBM, gradient boosting, and random forests combine predictions from many individual trees. By default, orbital combines all tree expressions into a single large expression. The `separate_trees` option, available in both packages, provides an alternative representation that may improve performance when running predictions in columnar databases.
+
+In R it is an argument to `orbital()`; in Python it is an argument to `export_sql()`.
+
+## The problem
+
+When orbital converts a tree ensemble to SQL, the default behavior creates a single massive nested expression. Here is a small boosted ensemble:
+
+```{r}
+bt_spec <- boost_tree(trees = 5, tree_depth = 2) |>
+  set_engine("xgboost") |>
+  set_mode("regression")
+
+bt_fit <- fit(workflow(outcome ~ ., bt_spec), data = sim)
+
+bt_orb <- orbital(bt_fit)
+length(bt_orb)
+```
+
+One equation, containing all five trees summed together:
+
+```
+prediction = (tree1) + (tree2) + (tree3) + ... + (tree5)
+```
+
+This works correctly, but has two limitations:
+
+1. **No parallelization**: Columnar databases like DuckDB, Snowflake, and BigQuery may not be able to parallelize the evaluation of a single expression. Each tree must be evaluated sequentially within the expression.
+
+2. **Expression depth limits**: Many databases limit expression nesting depth. Both SQLite and DuckDB default to 1000. A model with hundreds of trees can exceed this limit, causing failures like "parser stack overflow" or "maximum expression depth exceeded".
+
+## The solution
+
+Enabling `separate_trees` emits each tree as a separate intermediate column, then sums them:
+
+```{r}
+bt_sep <- orbital(bt_fit, separate_trees = TRUE)
+names(bt_sep)
+```
+
+The final equation just adds those columns up, plus the base score:
+
+```{r}
+bt_sep[[".pred"]]
+```
+
+This representation lets the database query optimizer evaluate trees in parallel, since each intermediate column is independent, and keeps nesting depth well below database limits.
+
+Critically, it computes the same thing:
+
+```{r}
+all.equal(
+  predict(bt_orb, sim)$.pred,
+  predict(bt_sep, sim)$.pred
+)
+```
+
+## What it costs
+
+The separate-trees form is not free. It trades depth for width, and the total amount of SQL goes up slightly because each tree now needs its own column alias:
+
+```{r}
+c(
+  default_equations = length(bt_orb),
+  separate_equations = length(bt_sep),
+  default_chars = sum(nchar(bt_orb)),
+  separate_chars = sum(nchar(bt_sep))
+)
+```
+
+The deeper effect is on the *nesting* of the query, which is what actually hits database limits. Compare the longest single expression in each version:
+
+```{r}
+c(
+  default_longest_expression = max(nchar(bt_orb)),
+  separate_longest_expression = max(nchar(bt_sep))
+)
+```
+
+That is the whole point: the same arithmetic, rearranged so no single expression is enormous. With 5 trees it hardly matters; with 500 it is the difference between a query that runs and one the parser rejects.
+
+## Usage
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+#| eval: false
+orbital_obj <- orbital(bt_fit, separate_trees = TRUE)
+```
+
+## Python
+
+```{python}
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.datasets import make_regression
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.pipeline import Pipeline
+
+X_arr, y = make_regression(n_samples=500, n_features=10, noise=10,
+                           random_state=1234)
+sim_py = pd.DataFrame(X_arr, columns=[f"x{i:02d}" for i in range(10)])
+
+gbt = Pipeline([
+    ("gbt", GradientBoostingRegressor(n_estimators=10, max_depth=3,
+                                      random_state=1234)),
+])
+_ = gbt.fit(sim_py, y)
+
+parsed = orbital.parse_pipeline(gbt, features=guess_datatypes(sim_py))
+
+default_sql = orbital.export_sql("sim", parsed, dialect="duckdb")
+separate_sql = orbital.export_sql("sim", parsed, dialect="duckdb",
+                                  separate_trees=True)
+
+pd.DataFrame({
+    "form": ["default", "separate_trees"],
+    "sql_chars": [len(default_sql), len(separate_sql)],
+})
+```
+
+The Python version restructures the query into a `WITH` clause rather than named intermediate columns, and the predictions are unchanged:
+
+```{python}
+import duckdb
+import numpy as np
+
+con_py = duckdb.connect()
+_ = con_py.register("sim", sim_py)
+
+np.allclose(
+    con_py.sql(default_sql).df().iloc[:, 0],
+    con_py.sql(separate_sql).df().iloc[:, 0],
+)
+```
+
+:::
+
+In R it works the same way through `predict()` on a database table, since the extra columns are just extra equations:
+
+```{r}
+con <- cars_con()
+sim_db <- dplyr::copy_to(con, sim, "sim")
+
+predict(bt_sep, sim_db)
+```
+
+Note that only `.pred` comes back: the per-tree columns are intermediates in the query, not output columns.
+
+## When to use it
+
+- Your ensemble has more than a few hundred trees, or the database errors with depth or stack limits.
+- You're running in a columnar database (DuckDB, Snowflake, BigQuery) and want the optimizer to parallelize tree evaluation.
+
+For small ensembles the default single expression is fine, and the separate-trees form makes the intermediate result wider (one column per tree) before the final sum. See [SQL expression sizes](sql-size.qmd) for how quickly ensembles grow in the first place, and [Database deployment](database-deployment.qmd) for putting the result into a table or view.
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

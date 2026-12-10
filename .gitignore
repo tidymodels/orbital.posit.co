@@ -1,0 +1,15 @@
+/.quarto/
+/_site/
+/.venv/
+.Rproj.user
+.Rhistory
+.RData
+__pycache__/
+
+# Note: _freeze/ is deliberately NOT ignored. Committing it lets the site be
+# rebuilt (and deployed) without R, Python, or a database being available.
+
+**/*.quarto_ipynb
+.httr-oauth
+.DS_Store
+.quarto

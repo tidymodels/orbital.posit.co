@@ -1,0 +1,201 @@
+---
+title: "Classification"
+description: >
+  Generate class predictions and class probabilities as SQL, and understand
+  what each package names and returns.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+library(tidymodels)
+tidymodels_prefer()
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+```
+
+Every other example on this site predicts a number. Classification is different in a way that matters for SQL: a single fitted model can produce several outputs (a predicted class, and one probability column per level), and you usually want to choose which of them the query returns.
+
+We'll use the `two_class_dat` data, which has two numeric predictors and a two-level outcome:
+
+```{r}
+data(two_class_dat, package = "modeldata")
+
+str(two_class_dat)
+```
+
+## R: pick your output with `type`
+
+By default, `orbital()` produces whatever the model's `predict()` would produce for its mode. For classification, the `type` argument selects between hard class predictions and probabilities.
+
+```{r}
+rec_spec <- recipe(Class ~ ., data = two_class_dat) |>
+  step_normalize(all_numeric_predictors())
+
+lr_fit <- fit(workflow(rec_spec, logistic_reg()), data = two_class_dat)
+```
+
+Probabilities give you one equation per level:
+
+```{r}
+orbital(lr_fit, type = "prob")
+```
+
+That is the inverse-logit written out longhand, and `.pred_Class2` is defined as `1 - .pred_Class1` rather than recomputed, which is both cheaper and guaranteed to sum to one.
+
+Class predictions add a `case_when()` that thresholds the probability at 0.5:
+
+```{r}
+orbital_class <- orbital(lr_fit, type = "class")
+
+names(orbital_class)
+```
+
+And you can ask for both at once, which is usually what you want in a deployed table:
+
+```{r}
+orbital_both <- orbital(lr_fit, type = c("class", "prob"))
+
+predict(orbital_both, two_class_dat) |> head()
+```
+
+::: {.callout-warning}
+## A display bug to be aware of
+
+In R orbital 0.5.1, printing an orbital object whose equations include a threshold like `0.5` (which is what a `.pred_class` equation contains) mangles numeric literals in the *other* equations on screen: you may see `2.0.5899` where the stored value is `2.0258990341433103`. The cause is that the print method's rounding uses `sub()` without `fixed = TRUE`, so `0.5` is treated as the regular expression `0`-any-`5` and matches `025` inside an unrelated number.
+
+Only the printing is affected. The stored expressions, the generated SQL, and all predictions are correct. Confirm with `unclass()` if a printed coefficient ever looks wrong:
+
+```{r}
+substr(unclass(orbital_class)[["A"]], 1, 40)
+```
+:::
+
+Those equations translate to SQL like any others:
+
+```{r}
+con <- cars_con()
+two_class_db <- dplyr::copy_to(con, two_class_dat, "two_class")
+
+predict(orbital_both, two_class_db)
+```
+
+Note that the class column arrives as text, not a factor. Databases have no factor type, so the level labels are compared and returned as strings. This is the type-fidelity limitation from [Pros and cons](pros-cons.qmd), and it means a level that never appeared in training will not raise an error, it will just fail every comparison.
+
+## Python: all outputs at once
+
+The Python package doesn't have a `type` argument. Conversion returns every output the ONNX graph produces, which for a classifier is the label plus one probability column per class:
+
+```{python}
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.datasets import make_classification
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.pipeline import Pipeline
+
+X_arr, y = make_classification(
+    n_samples=300, n_features=4, n_informative=4, n_redundant=0,
+    n_classes=2, random_state=1234,
+)
+dat = pd.DataFrame(X_arr, columns=[f"x{i}" for i in range(4)])
+COLUMNS = list(dat.columns)
+
+pipeline = Pipeline([
+    ("classifier", RandomForestClassifier(n_estimators=5, max_depth=3,
+                                          random_state=1234)),
+])
+_ = pipeline.fit(dat, y)
+
+parsed = orbital.parse_pipeline(pipeline, features=guess_datatypes(dat))
+sql = orbital.export_sql("dat", parsed, dialect="duckdb")
+```
+
+```{python}
+import duckdb
+
+con = duckdb.connect()
+_ = con.register("dat", dat)
+
+con.sql(sql).df().head()
+```
+
+The column names come from ONNX rather than from you: `output_label` for the class and `output_probability.<class>` for each probability.
+
+### Selecting fewer outputs
+
+There is no `type` equivalent, so to return just one of those columns you wrap the generated query in an outer `SELECT`:
+
+```{python}
+con.sql(f"SELECT output_label FROM ({sql})").df().head()
+```
+
+Note the quoting: the probability columns have a dot in their names, so they need to be quoted as identifiers.
+
+```{python}
+con.sql(f'SELECT "output_probability.1" AS prob FROM ({sql})').df().head()
+```
+
+The `projection` argument of `export_sql()` takes a `ResultsProjection`, but it is not the tool for this: as of version 0.6.0 its `select` argument *adds* columns to the result rather than restricting it, so naming an output that is already there raises `Duplicate column name`, and `ResultsProjection.omit()` is rejected by `export_sql()` outright. An outer `SELECT` is the reliable approach.
+
+Wrapping does not make the query more expensive in a columnar database: the optimizer prunes the unused output expressions. It does mean the SQL text still contains them, which matters for the size limits discussed in [SQL expression sizes](sql-size.qmd).
+
+## Logistic regression
+
+Both binary and multi-class logistic regression convert. The binary case is the inverse-logit, the same function the R package writes out longhand:
+
+```{python}
+from sklearn.linear_model import LogisticRegression
+
+binary_lr = Pipeline([("classifier", LogisticRegression())])
+_ = binary_lr.fit(dat, y)
+
+parsed_lr = orbital.parse_pipeline(binary_lr, features=guess_datatypes(dat))
+sql_lr = orbital.export_sql("dat", parsed_lr, dialect="duckdb")
+
+con.sql(sql_lr).df().head(3)
+```
+
+Which agrees with scikit-learn:
+
+```{python}
+np.allclose(
+    con.sql(sql_lr).df()["output_probability.1"].to_numpy(),
+    binary_lr.predict_proba(dat)[:, 1],
+)
+```
+
+Multi-class gives one probability column per class:
+
+```{python}
+X3, y3 = make_classification(
+    n_samples=300, n_features=4, n_informative=4, n_redundant=0,
+    n_classes=3, random_state=1234,
+)
+dat3 = pd.DataFrame(X3, columns=COLUMNS)
+
+multi_lr = Pipeline([("classifier", LogisticRegression())])
+_ = multi_lr.fit(dat3, y3)
+
+parsed3 = orbital.parse_pipeline(multi_lr, features=guess_datatypes(dat3))
+sql3 = orbital.export_sql("dat3", parsed3, dialect="duckdb")
+
+_ = con.register("dat3", dat3)
+con.sql(sql3).df().head(3)
+```
+
+## Comparing the two
+
+|  | R | Python |
+|---|---|---|
+| Choose class vs. probability | `type = "class"` / `"prob"` / both | all outputs, then an outer `SELECT` |
+| Output column names | `.pred_class`, `.pred_<level>` | `output_label`, `output_probability.<class>` |
+| Threshold other than 0.5 | a tailor postprocessor, see [Postprocessing](postprocessing.qmd) | write it into the outer `SELECT` |
+| Class column type | text in databases | integer or text, matching the label type |
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

@@ -1,0 +1,188 @@
+---
+title: "Supported backends"
+description: >
+  Run orbital predictions in SQLite, DuckDB, Spark, Arrow, and other backends.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+
+rec_spec <- recipe(mpg ~ disp + wt, data = cars) |>
+  step_normalize(all_numeric_predictors())
+wf_fit <- fit(workflow(rec_spec, linear_reg()), data = cars)
+orbital_obj <- orbital(wf_fit)
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+COLUMNS = ["disp", "wt"]
+X = cars[COLUMNS]
+pipeline = Pipeline([
+    ("scaler", StandardScaler()),
+    ("linear_regression", LinearRegression()),
+])
+_ = pipeline.fit(X, cars["mpg"])
+parsed = orbital.parse_pipeline(pipeline, features=guess_datatypes(X))
+```
+
+The two packages reach databases differently. The R package predicts directly on lazy database tables (dbplyr), data.table, Arrow, and Spark, in addition to generating standalone SQL. The Python package generates SQL in any dialect sqlglot supports (DuckDB, PostgreSQL, MySQL, SQLite, Snowflake, BigQuery, Spark SQL, and more), which you then run with your own connection.
+
+All examples on this page reuse a linear model of `mpg` on normalized `disp` and `wt`, so you can compare the output across backends. Every chunk is executed at render time except the Spark ones, which need a running cluster.
+
+## DuckDB
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+library(orbital)
+library(DBI)
+library(duckdb)
+
+con <- dbConnect(duckdb(dbdir = ":memory:"))
+cars_db <- dplyr::copy_to(con, cars, "cars")
+
+predict(orbital_obj, cars_db)
+```
+
+## Python
+
+```{python}
+import duckdb
+
+sql = orbital.export_sql("cars", parsed, dialect="duckdb")
+
+con = duckdb.connect()
+_ = con.register("cars", cars)
+
+con.sql(sql).df().head()
+```
+
+:::
+
+## SQLite
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+library(RSQLite)
+
+con_lite <- dbConnect(SQLite(), ":memory:")
+cars_sqlite <- dplyr::copy_to(con_lite, cars, "cars")
+
+predict(orbital_obj, cars_sqlite)
+```
+
+## Python
+
+```{python}
+import sqlite3
+
+sql_lite = orbital.export_sql("cars", parsed, dialect="sqlite")
+
+con_lite = sqlite3.connect(":memory:")
+_ = cars.to_sql("cars", con_lite, index=False)
+
+con_lite.execute(sql_lite).fetchmany(5)
+```
+
+:::
+
+Note what changed in the generated SQL. Because `/` is integer division in some dialects, the SQLite output casts to `REAL` before dividing, where the DuckDB output above divides directly. The PostgreSQL version casts to `DOUBLE PRECISION` and BigQuery uses `ieee_divide()` instead (see below). This is exactly the sort of detail you do not want to hand-translate:
+
+```{python}
+print(sql_lite)
+```
+
+## Spark
+
+Not executed here, since it needs a cluster.
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+#| eval: false
+library(sparklyr)
+
+sc <- spark_connect(master = "local")
+cars_spark <- copy_to(sc, cars)
+
+predict(orbital_obj, cars_spark)
+```
+
+## Python
+
+```{python}
+#| eval: false
+sql = orbital.export_sql("cars", parsed, dialect="spark")
+spark.sql(sql)
+```
+
+:::
+
+## R-only backends
+
+The R package can also predict without any database.
+
+Arrow tables go through the Arrow dplyr backend:
+
+```{r}
+library(arrow)
+
+predict(orbital_obj, as_arrow_table(cars))
+```
+
+`orbital_dt()` emits data.table code, which you can inspect or paste into a script:
+
+```{r}
+orbital_dt(orbital_obj)
+```
+
+And `orbital_r_fun()` writes a plain R function with no orbital dependency at all:
+
+```{r}
+orbital_r_fun(orbital_obj, file = stdout())
+```
+
+## Other dialects (Python)
+
+Any dialect known to sqlglot can be passed to `export_sql()`, with no connection needed:
+
+```{python}
+for dialect in ["postgres", "snowflake", "bigquery", "mysql"]:
+    print(f"--- {dialect} ---")
+    print(orbital.export_sql("cars", parsed, dialect=dialect))
+```
+
+## Choosing a backend
+
+|  | R | Python |
+|---|---|---|
+| Predict on a data frame | `predict()` | run the SQL, or `orbital.translate()` on an Ibis table |
+| Predict on a database table | `predict()` on a dbplyr table | generate SQL, run it yourself |
+| Get standalone SQL | `dbplyr::sql_render(predict(...))` | `export_sql()` |
+| Dialect coverage | whatever your dbplyr connection supports | anything sqlglot supports |
+| Needs a live connection to emit SQL | yes | no |
+| Non-SQL targets | Arrow, data.table, plain R function | Ibis expressions |
+
+The last two rows are the practical difference. Because the R package leans on dbplyr, it needs a connection object to know which dialect to write, and it gets non-SQL targets for free. Because the Python package compiles through sqlglot, it can emit Snowflake SQL from a laptop with no Snowflake in sight.
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+DBI::dbDisconnect(con_lite)
+```

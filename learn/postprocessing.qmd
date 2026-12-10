@@ -1,0 +1,166 @@
+---
+title: "Postprocessing"
+description: >
+  Carry tailor postprocessors (clamping, thresholds, equivocal zones) into
+  the generated SQL alongside the model.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+library(tidymodels)
+library(tailor)
+tidymodels_prefer()
+```
+
+A prediction is often not the last step. You might clamp a numeric prediction to a plausible range, or move a classification threshold away from 0.5 because the two kinds of error cost different amounts. In tidymodels those adjustments live in a [tailor](https://tailor.tidymodels.org) postprocessor attached to the workflow, and orbital treats them exactly like preprocessing: more equations, appended after the model's.
+
+This is an R-only capability. The Python package converts scikit-learn pipelines, which have no postprocessing stage, so anything equivalent has to be written into the SQL yourself.
+
+## Clamping a numeric prediction
+
+A linear model will happily predict a negative fuel economy if you give it a heavy enough car. `adjust_numeric_range()` bounds the output:
+
+```{r}
+tailor_spec <- tailor() |>
+  adjust_numeric_range(lower_limit = 15, upper_limit = 30)
+
+wf_fit <- fit(
+  workflow(mpg ~ disp + wt, linear_reg(), postprocessor = tailor_spec),
+  data = cars
+)
+
+orbital_obj <- orbital(wf_fit)
+orbital_obj
+```
+
+Two equations: the model, then the clamp. Note that the second one *reassigns* `.pred` in terms of itself, which is the same trick preprocessing uses when a recipe step overwrites a column.
+
+The bound is enforced in the predictions:
+
+```{r}
+range(predict(orbital_obj, cars)$.pred)
+```
+
+Compare that to the unclamped model, which goes below the lower limit:
+
+```{r}
+plain_fit <- fit(workflow(mpg ~ disp + wt, linear_reg()), data = cars)
+
+range(predict(orbital(plain_fit), cars)$.pred)
+```
+
+And because it is just another `CASE WHEN`, it survives translation to SQL:
+
+```{r}
+con <- cars_con()
+
+cat(orbital_query(orbital_obj, tbl(con, "cars")))
+```
+
+## Moving a classification threshold
+
+The other common case is classification. By default a two-class model predicts the majority class at a probability of 0.5, which is rarely what you want when false positives and false negatives differ in cost.
+
+```{r}
+data(two_class_dat, package = "modeldata")
+
+threshold_spec <- tailor() |>
+  adjust_probability_threshold(threshold = 0.75)
+
+class_fit <- fit(
+  workflow(Class ~ ., logistic_reg(), postprocessor = threshold_spec),
+  data = two_class_dat
+)
+```
+
+Threshold adjustments need both the probabilities and the class, since one is computed from the other. Asking for only one is an error rather than a silent no-op:
+
+```{r}
+#| error: true
+orbital(class_fit, type = "class")
+```
+
+With both, you get the probability equations and a class equation that thresholds at 0.75:
+
+```{r}
+orbital_class <- orbital(class_fit, type = c("prob", "class"))
+
+names(orbital_class)
+```
+
+`.pred_class` appears twice in that list: once from the model at the default threshold, once from the postprocessor. The equations are evaluated in order, so the later definition is the one that survives, the same way a recipe step that overwrites a column does.
+
+The effect is visible in the predictions. At the default threshold:
+
+```{r}
+default_fit <- fit(workflow(Class ~ ., logistic_reg()), data = two_class_dat)
+
+predict(orbital(default_fit, type = c("prob", "class")), two_class_dat)$.pred_class |>
+  table()
+```
+
+And at 0.75:
+
+```{r}
+predict(orbital_class, two_class_dat)$.pred_class |>
+  table()
+```
+
+```{r}
+#| include: false
+n_moved <- sum(
+  predict(orbital(default_fit, type = c("prob", "class")), two_class_dat)$.pred_class == "Class1"
+) - sum(predict(orbital_class, two_class_dat)$.pred_class == "Class1")
+```
+
+`r n_moved` rows moved from `Class1` to `Class2`, and that shift is baked into the query rather than applied by a downstream script that someone has to remember to run.
+
+## What can be translated
+
+Support is per-adjustment, and you can read the list off the package itself:
+
+```{r}
+methods("orbital") |>
+  as.character() |>
+  grep(
+    pattern = "range|threshold|equivocal|custom|calibration",
+    value = TRUE
+  )
+```
+
+Which gives:
+
+| Adjustment | Translates | Notes |
+|---|---|---|
+| `adjust_numeric_range()` | yes | becomes a `case_when()` clamp |
+| `adjust_probability_threshold()` | yes | needs `type = c("prob", "class")` |
+| `adjust_equivocal_zone()` | yes | needs `type = c("prob", "class")` |
+| `adjust_predictions_custom()` | yes | only if your expression is itself translatable |
+| `adjust_numeric_calibration()` | no | no `orbital` method exists for it |
+| `adjust_probability_calibration()` | no | same |
+
+(`step_range()` also shows up in that grep; it is a recipe step, not a postprocessor.)
+
+The calibration adjustments are the interesting exclusion. They fit a second model (often a GAM or isotonic regression) on held-out predictions, and that model's prediction step is not row-wise arithmetic, so it runs into the same wall as any other unsupported model. If you need calibration in the database, a monotone piecewise-linear approximation written as `adjust_predictions_custom()` will translate where the real thing won't.
+
+## In Python
+
+There is no postprocessing stage in a scikit-learn `Pipeline`, so there is nothing for orbital to convert. Write the adjustment into the query around the generated SQL:
+
+```{python}
+#| eval: false
+sql = orbital.export_sql("cars", parsed, dialect="duckdb")
+
+clamped = f"""
+  SELECT least(greatest(variable, 15), 30) AS prediction
+  FROM ({sql})
+"""
+```
+
+That works, but it is worth noticing what you lose: the adjustment is no longer part of the converted model, so nothing ties the two together when the model is retrained. See [Updating a deployed model](model-updates.qmd).
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

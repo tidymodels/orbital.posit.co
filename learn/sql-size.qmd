@@ -1,0 +1,236 @@
+---
+title: "SQL expression sizes"
+description: >
+  Understand how model type and hyperparameters affect the size of generated
+  SQL, and learn strategies for keeping queries manageable.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+library(tidymodels)
+tidymodels_prefer()
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+```
+
+When using orbital to generate SQL for in-database predictions, the size of the resulting SQL expression varies considerably depending on the model type and its hyperparameters. Understanding these size characteristics can help you choose appropriate models for database deployment. Everything on this page applies equally to the R and Python versions.
+
+All the numbers on this page are measured at render time rather than quoted, so they are real but specific to this data. Measure your own models; the *shape* of the relationships is what transfers.
+
+We need something bigger than `mtcars` for tree models to have anything to do, so this page uses a 1,000-row simulated regression problem with 20 predictors:
+
+```{r}
+set.seed(1234)
+sim <- modeldata::sim_regression(1000)
+split <- initial_split(sim)
+sim_train <- training(split)
+sim_test <- testing(split)
+
+dim(sim_train)
+```
+
+## How models translate to SQL
+
+Different model types produce fundamentally different SQL structures.
+
+**Linear models** become a single arithmetic expression, a sum of weighted terms:
+
+```{r}
+lm_fit <- fit(workflow(outcome ~ ., linear_reg()), data = sim_train)
+lm_orb <- orbital(lm_fit)
+
+lm_orb
+```
+
+SQL size scales linearly with the number of predictors: 20 predictors, 20 terms.
+
+**Tree-based models** become nested `CASE WHEN` statements. Here is a single shallow tree, which is small enough to read in full:
+
+```{r}
+tree_spec <- decision_tree(tree_depth = 2) |> set_mode("regression")
+tree_fit <- fit(workflow(outcome ~ ., tree_spec), data = sim_train)
+
+orbital(tree_fit)
+```
+
+Each split in the tree adds another condition, and ensemble methods sum many such trees together. Compare the two:
+
+```{r}
+c(
+  linear = sum(nchar(lm_orb)),
+  tree_depth_2 = sum(nchar(orbital(tree_fit)))
+)
+```
+
+## Tree depth affects SQL size
+
+For tree-based models, the depth of each tree directly impacts SQL size. Each level of depth can potentially double the number of leaf nodes, and each leaf requires its own path of conditions. Holding the number of trees fixed at 25:
+
+```{r}
+size_by_depth <- function(depth) {
+  spec <- boost_tree(trees = 25, tree_depth = depth) |>
+    set_engine("xgboost") |>
+    set_mode("regression")
+  fit_obj <- fit(workflow(outcome ~ ., spec), data = sim_train)
+  sum(nchar(orbital(fit_obj)))
+}
+
+depths <- c(1, 2, 3, 4, 6)
+data.frame(
+  tree_depth = depths,
+  sql_chars = vapply(depths, size_by_depth, numeric(1))
+) |>
+  transform(ratio_to_previous = round(sql_chars / c(NA, head(sql_chars, -1)), 2))
+```
+
+Each extra level of depth costs roughly a factor of two, tailing off at greater depths. In practice, trees rarely grow to their full potential depth because of early stopping and minimum leaf size constraints, but the relationship remains roughly exponential.
+
+## Number of trees in ensembles
+
+For ensemble methods like random forests and boosted trees, the number of trees is the primary driver of SQL size. Each tree in the ensemble adds its own block of `CASE WHEN` expressions, and these scale linearly:
+
+```{r}
+size_by_trees <- function(trees) {
+  spec <- boost_tree(trees = trees, tree_depth = 3) |>
+    set_engine("xgboost") |>
+    set_mode("regression")
+  fit_obj <- fit(workflow(outcome ~ ., spec), data = sim_train)
+  sum(nchar(orbital(fit_obj)))
+}
+
+n_trees <- c(10, 25, 50, 100)
+data.frame(
+  trees = n_trees,
+  sql_chars = vapply(n_trees, size_by_trees, numeric(1))
+) |>
+  transform(chars_per_tree = round(sql_chars / trees))
+```
+
+The per-tree cost is nearly constant, which makes estimation easy: doubling the number of trees doubles the SQL size. When you change both depth and tree count, the effects multiply.
+
+## Optimizing boosted trees for smaller SQL
+
+For boosted tree models, the number of trees and learning rate are interchangeable to some degree. Since SQL size scales linearly with the number of trees, you can often achieve similar predictive performance with fewer trees and a higher learning rate, dramatically reducing SQL size:
+
+```{r}
+configs <- list(
+  c(trees = 200, learn_rate = 0.01),
+  c(trees = 100, learn_rate = 0.05),
+  c(trees = 50, learn_rate = 0.10)
+)
+
+do.call(rbind, lapply(configs, function(cfg) {
+  spec <- boost_tree(
+    trees = cfg[["trees"]],
+    tree_depth = 3,
+    learn_rate = cfg[["learn_rate"]]
+  ) |>
+    set_engine("xgboost") |>
+    set_mode("regression")
+
+  fit_obj <- fit(workflow(outcome ~ ., spec), data = sim_train)
+
+  data.frame(
+    trees = cfg[["trees"]],
+    learn_rate = cfg[["learn_rate"]],
+    rmse = rmse_vec(sim_test$outcome, predict(fit_obj, sim_test)$.pred),
+    sql_chars = sum(nchar(orbital(fit_obj)))
+  )
+}))
+```
+
+On this data the smallest model is also the most accurate, because 200 trees at a learning rate of 0.01 has not finished learning. That won't always be the ordering, but it makes the point: the largest SQL is not automatically the best model, and it is worth checking the trade-off rather than assuming it.
+
+## Estimating SQL size
+
+::: {.panel-tabset group="language"}
+
+## R
+
+The `estimate_orbital_size()` function provides a fast way to estimate how large an orbital expression will be without actually generating it:
+
+```{r}
+bt_spec <- boost_tree(trees = 100, tree_depth = 4) |>
+  set_engine("xgboost") |>
+  set_mode("regression")
+
+bt_fit <- fit(workflow(outcome ~ ., bt_spec), data = sim_train)
+
+estimated <- estimate_orbital_size(bt_fit)
+actual <- sum(nchar(orbital(bt_fit)))
+
+c(estimated = estimated, actual = actual,
+  ratio = round(estimated / actual, 3))
+```
+
+The estimate is in the right ballpark but runs low, so treat it as a lower bound and a way to *compare* candidate models rather than as a prediction of the final byte count. Its real value is speed: it skips building the full expression, so you can capture estimated sizes during hyperparameter tuning with the `extract` argument of `tune::control_grid()` and plot accuracy against size across a whole grid.
+
+## Python
+
+There is no size estimator in the Python package yet; generate the SQL and measure it:
+
+```{python}
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.datasets import make_regression
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeRegressor
+
+X, y = make_regression(n_samples=1000, n_features=20, noise=10, random_state=1234)
+sim = pd.DataFrame(X, columns=[f"x{i:02d}" for i in range(20)])
+COLUMNS = list(sim.columns)
+features = guess_datatypes(sim)
+
+
+def sql_size(model):
+    pipeline = Pipeline([
+            ("model", model),
+    ])
+    pipeline.fit(sim, y)
+    parsed = orbital.parse_pipeline(pipeline, features=features)
+    return len(orbital.export_sql("sim", parsed, dialect="duckdb"))
+
+
+pd.DataFrame({
+    "model": ["linear", "tree (depth 3)", "gbt (10 trees)",
+              "gbt (25 trees)", "gbt (50 trees)"],
+    "sql_chars": [
+        sql_size(LinearRegression()),
+        sql_size(DecisionTreeRegressor(max_depth=3, random_state=1234)),
+        sql_size(GradientBoostingRegressor(n_estimators=10, max_depth=3,
+                                           random_state=1234)),
+        sql_size(GradientBoostingRegressor(n_estimators=25, max_depth=3,
+                                           random_state=1234)),
+        sql_size(GradientBoostingRegressor(n_estimators=50, max_depth=3,
+                                           random_state=1234)),
+    ],
+})
+```
+
+The same linear-in-trees relationship holds.
+
+:::
+
+## Practical considerations
+
+When choosing models for database deployment:
+
+1. **Linear models** produce the most compact SQL and are ideal when the relationship is approximately linear.
+
+2. **Single decision trees** offer a middle ground with interpretable rules and moderate SQL size.
+
+3. **Ensemble methods** (random forests, boosted trees) provide the best predictive performance but generate large SQL expressions.
+
+4. **Database limits**: Some databases have query size limits or performance degradation with very large queries. Test your generated SQL in your target environment.
+
+5. **Trade-offs**: You may need to balance model accuracy against SQL complexity. A simpler model with slightly lower accuracy might be preferable if it generates manageable SQL.
+
+6. **Expression depth limits**: Beyond query size, some databases limit expression nesting depth (e.g. ~1000 in SQLite/DuckDB). Large tree ensembles can exceed these limits even when the total SQL size is acceptable. The `separate_trees` option, available in both packages, emits each tree separately, keeping depth under control and enabling parallel tree evaluation in columnar databases. See [Parallel tree evaluation](separate-trees.qmd).
+
+Note that estimated size is a useful proxy but doesn't perfectly predict computation time. Query optimizers, caching, parallelization, and hardware all affect actual execution speed. If execution time is critical, benchmark your top candidates directly in your target database environment.

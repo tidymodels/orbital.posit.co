@@ -1,0 +1,226 @@
+---
+title: "Get started"
+description: >
+  Train a model, convert it with orbital, and run predictions as SQL.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+```
+
+orbital turns a fitted model into a representation that can produce predictions without the original modeling framework. The predictions are identical to those from the original model, but with far fewer dependencies, and they can run directly in a database.
+
+## Installation
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```r
+install.packages("orbital")
+```
+
+## Python
+
+```bash
+pip install orbital
+```
+
+:::
+
+## The data
+
+Every example on this site uses the same 32-row `mtcars` table, read from the same CSV in both languages, so R and Python results can be compared directly.
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+cars <- read.csv("data/mtcars.csv")
+head(cars[c("mpg", "disp", "wt")])
+```
+
+## Python
+
+```{python}
+cars = pd.read_csv("data/mtcars.csv")
+cars[["mpg", "disp", "wt"]].head()
+```
+
+:::
+
+## Train a model
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+library(orbital)
+library(recipes)
+library(parsnip)
+library(workflows)
+
+rec_spec <- recipe(mpg ~ disp + wt, data = cars) |>
+  step_normalize(all_numeric_predictors())
+
+wf_fit <- fit(workflow(rec_spec, linear_reg()), data = cars)
+```
+
+## Python
+
+```{python}
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+COLUMNS = ["disp", "wt"]
+X = cars[COLUMNS]
+
+pipeline = Pipeline([
+    ("scaler", StandardScaler()),
+    ("linear_regression", LinearRegression()),
+])
+_ = pipeline.fit(X, cars["mpg"])
+```
+
+:::
+
+## Convert it
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+orbital_obj <- orbital(wf_fit)
+orbital_obj
+```
+
+The printed object *is* the model: an ordered, named vector of expressions. Each line is one derived column, written in terms of the input columns and the lines above it.
+
+## Python
+
+Conversion needs to know the type of each input column, since the SQL it writes is typed. `guess_datatypes()` reads them off the training data for you:
+
+```{python}
+import orbital
+from orbital.types import guess_datatypes
+
+features = guess_datatypes(X)
+features
+```
+
+You can also write that dictionary by hand (`{"disp": DoubleColumnType(), ...}`) when the prediction data has types the training data doesn't, but reading them off the data you just fit on is both shorter and harder to get wrong.
+
+```{python}
+parsed = orbital.parse_pipeline(pipeline, features=features)
+print(parsed)
+```
+
+The parsed pipeline is an expression graph rather than a readable list, so it prints as the sequence of ONNX-level operations it will translate.
+
+:::
+
+## Predict, or export SQL
+
+::: {.panel-tabset group="language"}
+
+## R
+
+Orbital objects predict directly on data frames:
+
+```{r}
+predict(orbital_obj, cars) |> head()
+```
+
+They also predict on lazy database tables, where the equations are translated to SQL by dbplyr and evaluated by the database:
+
+```{r}
+con <- cars_con()
+cars_db <- tbl(con, "cars")
+
+predict(orbital_obj, cars_db)
+```
+
+`orbital_sql()` gives you the SQL for each equation, one fragment per derived column:
+
+```{r}
+orbital_sql(orbital_obj, con)
+```
+
+To get a single runnable statement instead, render the lazy query:
+
+```{r}
+dbplyr::sql_render(predict(orbital_obj, cars_db))
+```
+
+## Python
+
+Export SQL in the dialect of your target database and run it there:
+
+```{python}
+sql = orbital.export_sql("cars", parsed, dialect="duckdb")
+print(sql)
+```
+
+```{python}
+import duckdb
+
+con = duckdb.connect()
+_ = con.register("cars", cars)
+
+con.sql(sql).df().head()
+```
+
+:::
+
+## Check that it matches
+
+The point of orbital is that the translated model gives the same answers as the original. That is worth verifying rather than assuming:
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+orig <- predict(wf_fit, cars)$.pred
+conv <- predict(orbital_obj, cars)$.pred
+
+all.equal(orig, conv)
+max(abs(orig - conv))
+```
+
+## Python
+
+```{python}
+orig = pipeline.predict(cars[COLUMNS])
+conv = con.sql(sql).df().iloc[:, 0].to_numpy()
+
+print(np.allclose(orig, conv))
+print(np.abs(orig - conv).max())
+```
+
+:::
+
+Identical to floating-point tolerance, with the difference coming only from the order operations get evaluated in.
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```
+
+## Where to next
+
+- [How it works](learn/how-it-works.qmd) for the concept and the machinery behind each package.
+- [Classification](learn/classification.qmd) for probabilities and class predictions, which look different from the regression case above.
+- [Supported backends](learn/backends.qmd) for running in other databases.
+- [Database deployment](learn/database-deployment.qmd) for turning predictions into tables or views.
+- [Troubleshooting](learn/troubleshooting.qmd) when a model or step isn't supported.

@@ -1,0 +1,60 @@
+---
+title: "Learn more"
+description: >
+  Every article on this site, grouped by what you're trying to work out.
+toc: false
+---
+
+If you haven't converted a model yet, start with [Get started](../get-started.qmd). Everything below assumes you have.
+
+Each article covers both the R and Python packages where they both apply, and says so plainly where they don't. All code on these pages is executed when the site is built, so the outputs, including the error messages, are real.
+
+## Understanding it
+
+[How it works](how-it-works.qmd)
+: The one idea behind orbital, and the very different machinery the R and Python packages use to implement it. Read this before trying to reason about why something didn't translate.
+
+[Pros and cons](pros-cons.qmd)
+: An honest accounting, with each claim demonstrated rather than asserted. The "no input checking" section is the one people wish they had read first.
+
+[orbital and model servers](vs-model-servers.qmd)
+: How this compares to deploying behind an API with vetiver, plumber, or FastAPI, and why the two compose better than they compete.
+
+## Using it
+
+[Classification](classification.qmd)
+: Class predictions and probabilities, which behave differently from the regression case and are named differently in each language.
+
+[Postprocessing](postprocessing.qmd)
+: Carrying tailor adjustments (clamping, thresholds, equivocal zones) into the query along with the model. R only.
+
+[Supported backends](backends.qmd)
+: DuckDB, SQLite, Spark, Arrow, data.table, and the long list of SQL dialects the Python package can emit.
+
+## Deploying it
+
+[Database deployment](database-deployment.qmd)
+: Turning the prediction query into a table or a view, and what "stale" actually looks like when you pick wrong.
+
+[Updating a deployed model](model-updates.qmd)
+: Versioning the converted model and swapping in a retrained one without breaking the queries that read from it.
+
+[Case study: house prices in a database](case-study.qmd)
+: The whole path end to end on messier data, finishing with the thing that makes this worth doing: predictions used inside a grouped SQL query.
+
+## When it goes wrong
+
+[SQL expression sizes](sql-size.qmd)
+: How model choice and hyperparameters drive the size of the generated SQL, measured rather than guessed.
+
+[Parallel tree evaluation](separate-trees.qmd)
+: The `separate_trees` option, for ensembles that hit database expression-depth limits.
+
+[Troubleshooting](troubleshooting.qmd)
+: The common errors, each one reproduced, with what to do about it. Includes the dependency-version traps that make Python tree models fail for reasons that look nothing like the cause.
+
+## Reference
+
+- [Supported models](../supported-models.qmd) on this site, for the high-level summary.
+- [R function reference](https://orbital.tidymodels.org/reference/index.html) and [supported models and steps](https://orbital.tidymodels.org/articles/supported-models.html).
+- [Python API reference](https://posit-dev.github.io/orbital/apiref/).

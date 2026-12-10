@@ -1,0 +1,196 @@
+/* orbital — light theme, colors drawn from the hex logo */
+
+:root {
+  /* Sampled from https://orbital.tidymodels.org/logo.png */
+  --orbital-purple-deep: #1f0137;  /* hex background */
+  --orbital-purple: #83227d;       /* hex border, small planet */
+  --orbital-plum: #58185b;
+  --orbital-pink: #d55e8b;         /* satellite body */
+  --orbital-magenta: #c13a72;
+  --orbital-cream: #fbf7cb;        /* "ORBITAL" lettering */
+  --orbital-panel: #c4d4ea;        /* solar panels */
+  --orbital-orange: #e8722c;
+
+  --orbital-bg: #ffffff;
+  --orbital-surface: #faf8fb;
+  --orbital-border: #e4dbe6;
+  --orbital-text: #241a28;
+  --orbital-muted: #6b5f70;
+
+  --bs-body-bg: var(--orbital-bg);
+  --bs-body-color: var(--orbital-text);
+  --bs-link-color: var(--orbital-purple);
+  --bs-link-hover-color: var(--orbital-magenta);
+  --bs-emphasis-color: var(--orbital-purple-deep);
+}
+
+body {
+  background-color: var(--orbital-bg);
+  color: var(--orbital-text);
+}
+
+/* ---------- Navbar ---------- */
+
+.navbar {
+  background-color: var(--orbital-purple-deep) !important;
+  border-bottom: 3px solid var(--orbital-purple);
+}
+
+.navbar .navbar-brand,
+.navbar .nav-link,
+.navbar .dropdown-toggle {
+  color: var(--orbital-cream) !important;
+}
+
+.navbar .navbar-brand {
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.navbar .nav-link:hover,
+.navbar .nav-link:focus {
+  color: var(--orbital-pink) !important;
+}
+
+.dropdown-menu {
+  background-color: #ffffff;
+  border: 1px solid var(--orbital-border);
+}
+
+.dropdown-item {
+  color: var(--orbital-text);
+}
+
+.dropdown-item:hover,
+.dropdown-item:focus {
+  background-color: rgba(131, 34, 125, 0.08);
+  color: var(--orbital-purple);
+}
+
+/* ---------- Headings ---------- */
+
+h1, h2, h3, h4, h5, h6,
+.title {
+  color: var(--orbital-purple-deep);
+}
+
+h1, .title {
+  color: var(--orbital-purple);
+}
+
+h2 {
+  border-bottom: 2px solid var(--orbital-border);
+  padding-bottom: 0.3rem;
+}
+
+/* ---------- Code ---------- */
+
+pre, div.sourceCode {
+  background-color: var(--orbital-surface) !important;
+  border: 1px solid var(--orbital-border);
+  border-radius: 8px;
+}
+
+pre code, code {
+  color: var(--orbital-text);
+}
+
+code:not(pre code) {
+  background-color: rgba(213, 94, 139, 0.12);
+  color: var(--orbital-plum);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+}
+
+/* ---------- Tabs, tables, TOC ---------- */
+
+.panel-tabset .nav-tabs {
+  border-bottom-color: var(--orbital-border);
+}
+
+.panel-tabset .nav-tabs .nav-link {
+  color: var(--orbital-muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+.panel-tabset .nav-tabs .nav-link.active {
+  color: var(--orbital-purple);
+  background-color: var(--orbital-surface);
+  border-color: var(--orbital-border) var(--orbital-border) transparent;
+}
+
+.table > :not(caption) > * > * {
+  border-color: var(--orbital-border);
+  color: var(--orbital-text);
+}
+
+thead th {
+  background-color: var(--orbital-surface);
+  color: var(--orbital-purple-deep);
+}
+
+#quarto-margin-sidebar,
+#TOC {
+  color: var(--orbital-muted);
+}
+
+#TOC .nav-link,
+#quarto-margin-sidebar .nav-link {
+  color: var(--orbital-muted);
+  border-left: 2px solid transparent;
+}
+
+#TOC .nav-link:hover,
+#quarto-margin-sidebar .nav-link:hover {
+  color: var(--orbital-purple);
+}
+
+#TOC .nav-link.active,
+#quarto-margin-sidebar .nav-link.active {
+  color: var(--orbital-purple);
+  border-left-color: var(--orbital-pink);
+}
+
+/* ---------- Buttons ---------- */
+
+.btn-primary {
+  background-color: var(--orbital-purple);
+  border: 1px solid var(--orbital-purple);
+  color: var(--orbital-cream);
+  transition: background-color 0.2s ease, transform 0.2s ease;
+}
+
+.btn-primary:hover,
+.btn-primary:focus {
+  background-color: var(--orbital-magenta);
+  border-color: var(--orbital-magenta);
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+
+/* ---------- Callouts & footer ---------- */
+
+.callout {
+  background-color: var(--orbital-surface);
+  border-color: var(--orbital-border);
+}
+
+.callout .callout-title {
+  background-color: rgba(131, 34, 125, 0.06) !important;
+}
+
+.nav-footer {
+  background-color: var(--orbital-surface);
+  border-top: 3px solid var(--orbital-purple);
+  color: var(--orbital-muted);
+}
+
+.nav-footer a {
+  color: var(--orbital-purple);
+}
+
+hr {
+  border-color: var(--orbital-border);
+  opacity: 1;
+}

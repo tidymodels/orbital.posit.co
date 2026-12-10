@@ -1,0 +1,192 @@
+---
+title: "Supported models"
+description: >
+  Which models and preprocessing steps are supported in the R and Python
+  versions of orbital.
+---
+
+## R
+
+A lot of the support is based around tidymodels and what models, recipes steps and tailor methods it supports.
+
+### Models
+
+- `linear_reg()`
+  - `lm`
+  - `glm`
+  - `glmnet`
+  - `quantreg`
+- `logistic_reg()`
+  - `glm`
+  - `glmnet`
+  - `LiblineaR`
+- `multinom_reg()`
+  - `nnet`
+  - `glmnet`
+- `decision_tree()`
+  - `rpart`
+  - `partykit`
+  - `C5.0`
+- `rand_forest()`
+  - `ranger`
+  - `randomForest`
+  - `partykit`
+  - `aorsf`
+- `boost_tree()`
+  - `xgboost`
+  - `lightgbm`
+  - `catboost`
+  - `C5.0`
+  - `mboost`
+  - `h2o`
+- `bag_tree()`
+  - `rpart`
+  - `C5.0`
+- `C5_rules()`
+  - `C5.0`
+- `cubist_rules()`
+  - `Cubist`
+- `rule_fit()`
+  - `xrf`
+  - `h2o`
+- `bart()`
+  - `dbarts`
+- `mars()`
+  - `earth`
+- `svm_linear()`
+  - `LiblineaR`
+  - `kernlab`
+- `mlp()`
+  - `nnet`
+- `discrim_linear()`
+  - `MASS`
+  - `mda`
+  - `sda`
+  - `sparsediscrim`
+- `discrim_quad()`
+  - `MASS`
+- `naive_Bayes()`
+  - `klaR`
+  - `naivebayes`
+- `pls()`
+  - `mixOmics`
+- `null_model()`
+  - `parsnip`
+
+`svm_linear()` is limited to linear kernels, and `mlp()` to small hidden layers.
+
+### Recipe steps
+
+- Scaling and ranges
+  - `step_center()`
+  - `step_scale()`
+  - `step_normalize()`
+  - `step_range()`
+- Transformations
+  - `step_log()`
+  - `step_sqrt()`
+  - `step_inverse()`
+  - `step_BoxCox()`
+  - `step_YeoJohnson()`
+  - `step_mutate()`
+  - `step_intercept()`
+  - `step_ratio()`
+  - `step_lag()`
+- Splines
+  - `step_spline_b()`
+  - `step_spline_natural()`
+  - `step_spline_convex()`
+  - `step_spline_monotone()`
+  - `step_spline_nonnegative()`
+- Imputation and missingness
+  - `step_impute_mean()`
+  - `step_impute_median()`
+  - `step_impute_mode()`
+  - `step_indicate_na()`
+  - `step_filter_missing()`
+- Categorical handling
+  - `step_dummy()`
+  - `step_novel()`
+  - `step_other()`
+  - `step_unknown()`
+  - `step_bin2factor()`
+  - `step_discretize()`
+- Target encoding
+  - `step_lencode_glm()`
+  - `step_lencode_bayes()`
+  - `step_lencode_mixed()`
+- Dimensionality reduction
+  - `step_pca()`
+  - `step_pca_sparse()`
+  - `step_pca_sparse_bayes()`
+  - `step_pca_truncated()`
+- Selection and filtering
+  - `step_corr()`
+  - `step_nzv()`
+  - `step_zv()`
+  - `step_lincomb()`
+  - `step_rm()`
+  - `step_select()`
+  - `step_rename()`
+- Class imbalance
+  - `step_upsample()`
+  - `step_downsample()`
+  - `step_smote()`
+  - `step_smotenc()`
+  - `step_bsmote()`
+  - `step_adasyn()`
+  - `step_nearmiss()`
+  - `step_rose()`
+  - `step_tomek()`
+
+### Postprocessing
+
+Tailor adjustments: 
+  - `adjust_equivocal_zone()`
+  - `adjust_numeric_range()`
+  - `adjust_probability_threshold()`
+  - `adjust_predictions_custom()`
+
+## Python
+
+### Models
+
+- Linear models
+  - `LinearRegression`
+  - `LogisticRegression`
+  - `Lasso`
+  - `ElasticNet`
+- Decision trees
+  - `DecisionTreeRegressor`, `DecisionTreeClassifier`
+- Ensembles
+  - `RandomForestRegressor`, `RandomForestClassifier`
+  - `GradientBoostingRegressor`, `GradientBoostingClassifier`
+- Neural networks
+  - `MLPRegressor`, `MLPClassifier`
+  - PyTorch feed-forward networks
+
+Neural network support, for both frameworks, is limited to feed-forward architectures: convolutional, recurrent, attention, and embedding layers are not supported.
+
+### Preprocessing
+
+- Scaling
+  - `StandardScaler`
+  - `MinMaxScaler`
+- Imputation
+  - `SimpleImputer`
+- Encoding
+  - `OneHotEncoder`
+  - `LabelEncoder`
+  - `TargetEncoder`
+- Dimensionality reduction
+  - `PCA`
+- Feature selection
+  - `SelectKBest`
+  - `VarianceThreshold`
+- Composition
+  - `Pipeline`
+  - `ColumnTransformer`
+
+## What fundamentally can't be supported
+
+Predictions must be expressible as SQL-compatible operations. This limits us to models and methods that can represent their transformation using arithmatic, simple functions, and conditionals. The conditionals are typically found in the tree based models and can easily be converted to `CASE WHEN` statements. Models requiring kernels, nearest-neighbor lookups, or iterative computation at prediction time (SVMs with nonlinear kernels, KNN, GPs) don't fit this framework in either language.

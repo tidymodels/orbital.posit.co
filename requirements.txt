@@ -1,0 +1,16 @@
+# Python environment for rendering this site.
+#
+#   uv venv .venv --python 3.12
+#   uv pip install -r requirements.txt
+#
+# Note: do not install the `orbitalml` package. It is a transitional proxy that
+# pins orbital 0.2.2, which is far behind and fails on current sqlglot,
+# protobuf, and scikit-learn.
+orbital==0.6.0
+
+scikit-learn
+duckdb
+pandas
+numpy
+torch
+jupyter

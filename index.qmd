@@ -1,0 +1,63 @@
+---
+title: "orbital"
+toc: false
+---
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+```
+
+## Run your models where your data lives
+
+Both R and Python have great tools to train models, pipelines, or workflows. Putting a trained modeling pipeline into production often means standing up a runtime, managing dependencies, and moving data around.
+
+orbital takes a different approach: it converts your fitted model, preprocessing included, into SQL, so predictions run directly inside your database. No R or Python runtime in production, no model server, no moving data around, fully auditable queries.
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+library(orbital)
+library(tidymodels)
+
+wf_fit <- fit(workflow(mpg ~ disp + wt, linear_reg()), data = cars)
+
+orbital_obj <- orbital(wf_fit)
+orbital_obj
+```
+
+## Python
+
+```{python}
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import Pipeline
+
+X = cars[["disp", "wt"]]
+
+pipeline = Pipeline([("linear_regression", LinearRegression())])
+_ = pipeline.fit(X, cars["mpg"])
+
+parsed = orbital.parse_pipeline(pipeline, features=guess_datatypes(X))
+print(orbital.export_sql("cars", parsed, dialect="duckdb"))
+```
+
+:::
+
+## How it works
+
+- **R**: [orbital](https://github.com/tidymodels/orbital) converts fitted tidymodels workflows (parsnip models, recipes, tailor postprocessors) into an ordered list of expressions with the help of [tidypredict](https://github.com/tidymodels/tidypredict), these are then be turned into SQL using dbplyr.
+
+- **Python**: [orbital](https://github.com/posit-dev/orbital) converts scikit-learn pipelines and PyTorch feed-forward networks through ONNX into Ibis expressions, that can then be translated to the SQL dialect of your choice.
+
+Both share the same idea: prediction is just arithmetic and `CASE wHEN` statements, and databases are very good at those. See [How it works](learn/how-it-works.qmd) for the concept and the machinery behind each package.
+
+[Get started](get-started.qmd){.btn .btn-primary}

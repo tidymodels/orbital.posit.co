@@ -1,0 +1,164 @@
+---
+title: "Updating a deployed model"
+description: >
+  Version converted models, and swap a retrained model into a database
+  without breaking the queries that read from it.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+library(tidymodels)
+tidymodels_prefer()
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import Pipeline
+
+COLUMNS = ["disp", "wt"]
+X = cars[COLUMNS]
+pipeline = Pipeline([
+    ("linear_regression", LinearRegression()),
+])
+_ = pipeline.fit(X, cars["mpg"])
+parsed = orbital.parse_pipeline(pipeline, features=guess_datatypes(X))
+```
+
+[Database deployment](database-deployment.qmd) covers what happens when the *data* changes. This page covers the other kind of staleness: the model itself has been retrained and the database is still computing predictions from the old coefficients.
+
+The good news is that a converted model is text. That makes it something you can diff, review, store next to your code, and swap out with a single DDL statement. The awkward news is that nothing in the database knows a model version exists, so you have to introduce one yourself.
+
+## A converted model is a file
+
+The R package can write an orbital object to JSON and read it back:
+
+```{r}
+wf_fit <- fit(workflow(mpg ~ disp + wt, linear_reg()), data = cars)
+orbital_obj <- orbital(wf_fit)
+
+path <- tempfile(fileext = ".json")
+orbital_json_write(orbital_obj, path)
+
+cat(readLines(path), sep = "\n")
+```
+
+That is the entire deployable artifact. Reading it back gives an object that predicts identically, with no tidymodels involved in the round trip:
+
+```{r}
+restored <- orbital_json_read(path)
+
+all.equal(
+  predict(orbital_obj, cars),
+  predict(restored, cars)
+)
+```
+
+Two things follow. First, this file belongs in version control, because a diff of it is a genuinely reviewable summary of what changed between two models. Second, the `version` field means the format is expected to evolve, so pin your orbital version in the environment that reads these files.
+
+In Python the equivalent artifact is the SQL string itself, or the `ParsedPipeline`, which you can save and reload:
+
+```{python}
+import tempfile, os
+from orbital.ast import ParsedPipeline
+
+path = os.path.join(tempfile.mkdtemp(), "model.orbital")
+parsed.dump(path)
+
+reloaded = ParsedPipeline.load(path)
+orbital.export_sql("cars", reloaded, dialect="duckdb") == \
+    orbital.export_sql("cars", parsed, dialect="duckdb")
+```
+
+That file is the serialized ONNX graph, so it is a binary artifact rather than a readable one. If you want something reviewable in Python, version the generated SQL string instead.
+
+## What a retrain actually changes
+
+Say we retrain on more data. Nothing about the *shape* of the query changes, only the numbers in it:
+
+```{r}
+set.seed(1234)
+cars_more <- rbind(cars, transform(cars, mpg = mpg * 1.05))
+
+refit <- fit(workflow(mpg ~ disp + wt, linear_reg()), data = cars_more)
+orbital_new <- orbital(refit)
+
+data.frame(
+  version = c("old", "new"),
+  equation = c(unclass(orbital_obj)[[".pred"]], unclass(orbital_new)[[".pred"]])
+)
+```
+
+Same columns in, same column out, different constants. That is the common case, and it is what makes the swap below safe: any query written against `.pred` keeps working.
+
+The uncommon case is a change in the *interface*: you add a predictor, drop one, or switch from a regression to a classification. Then the set of input columns or output columns changes, and every consumer of the view has to change with it. Treat those as breaking changes and give them a new object name rather than replacing the old one in place.
+
+## Swapping the model in the database
+
+Deploy the prediction query as a view, and a retrain becomes a `CREATE OR REPLACE VIEW`:
+
+```{r}
+con <- cars_con()
+
+old_sql <- orbital_query(orbital_obj, tbl(con, "cars"))
+invisible(dbExecute(con, paste("CREATE VIEW predictions AS", old_sql)))
+
+head(dbGetQuery(con, "SELECT * FROM predictions"), 3)
+```
+
+Now replace it with the retrained model:
+
+```{r}
+new_sql <- orbital_query(orbital_new, tbl(con, "cars"))
+invisible(dbExecute(con, paste("CREATE OR REPLACE VIEW predictions AS", new_sql)))
+
+head(dbGetQuery(con, "SELECT * FROM predictions"), 3)
+```
+
+Downstream queries never changed, and there was no window where `predictions` did not exist. That last part is the argument for `CREATE OR REPLACE` over `DROP` then `CREATE`: in most databases the replacement is atomic, so a dashboard querying the view during the swap sees either the old model or the new one, never a missing relation.
+
+For a materialized table, the equivalent is `CREATE OR REPLACE TABLE`, which does have a window where the data is being rewritten. Where that matters, write to a new table and rename.
+
+## Keeping track of which model produced a prediction
+
+Nothing above records *which* model a stored prediction came from. That is worth fixing before you need it. Stamp the model version into the query:
+
+```{r}
+versioned_sql <- paste0(
+  "SELECT *, 'mpg-linear-v2' AS model_version, ",
+  "current_timestamp AS predicted_at FROM (", new_sql, ")"
+)
+
+invisible(dbExecute(con, paste("CREATE OR REPLACE VIEW predictions AS", versioned_sql)))
+
+head(dbGetQuery(con, "SELECT * FROM predictions"), 3)
+```
+
+The columns cost nothing to compute and they turn "these numbers look wrong" into an answerable question. A tag that matches the filename of the JSON artifact in version control is enough; it does not need to be a hash.
+
+## A checklist
+
+1. Convert, then write the artifact (`orbital_json_write()`, or the SQL text) into version control.
+2. Diff it against the deployed version. A linear model's diff is readable; a tree ensemble's is not, so rely on the tests instead.
+3. Check that predictions match the framework on a holdout set *before* deploying, since the database will not tell you if they don't:
+
+```{r}
+framework <- predict(refit, cars)$.pred
+converted <- predict(orbital_new, cars)$.pred
+
+all.equal(framework, converted)
+```
+
+4. Confirm the input and output column names are unchanged. If they aren't, this is a breaking change.
+5. Swap with `CREATE OR REPLACE VIEW`.
+6. Stamp the version into the output.
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

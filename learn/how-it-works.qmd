@@ -1,0 +1,192 @@
+---
+title: "How it works"
+description: >
+  The shared idea behind orbital, and the very different machinery the R and
+  Python packages use to arrive at the same predictions.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+```
+
+orbital has one idea at its core, and two quite different implementations of it. This page covers the idea first, because that is what you need to reason about your own models, then the machinery, because that is what you need when something doesn't translate.
+
+## Conceptually
+
+### A fitted model is a recipe for arithmetic
+
+Training a model is expensive, iterative, and full of decisions. *Predicting* with a trained model is not. Once the parameters are fixed, prediction is a fixed sequence of operations on the columns of a row: multiply, add, compare, pick a branch, exponentiate. Nothing in that list needs an optimizer, a gradient, or a copy of the training data.
+
+The fitted objects you get back from tidymodels or scikit-learn carry far more than that sequence. They keep training data, diagnostics, call histories, and framework internals, because they are designed for inspection and re-use. orbital's job is to throw all of that away and keep only the arithmetic.
+
+We can put a number on "far more". Here is a fitted workflow and the orbital object derived from it:
+
+```{r}
+rec_spec <- recipe(mpg ~ disp + wt, data = cars) |>
+  step_normalize(all_numeric_predictors())
+
+wf_fit <- fit(workflow(rec_spec, linear_reg()), data = cars)
+orbital_obj <- orbital(wf_fit)
+
+c(
+  workflow = lobstr::obj_size(wf_fit),
+  orbital = lobstr::obj_size(orbital_obj)
+)
+```
+
+### Preprocessing is arithmetic too
+
+The step most people forget is preprocessing. A normalization step is `(x - mean) / sd` with the mean and standard deviation learned at training time. A dummy encoding is a set of equality comparisons. A spline basis is a polynomial expansion. Once fitted, each of these is as much a fixed calculation as the model itself.
+
+That is why orbital works on whole pipelines (a tidymodels workflow, a scikit-learn `Pipeline`) rather than the model object alone. The output is one continuous chain of calculations from raw input columns to prediction, with no gap where you have to remember to scale something yourself.
+
+### The result is an ordered list of column definitions
+
+Flatten that chain and you get a list of assignments, each one written in terms of the input columns and the assignments above it:
+
+```{r}
+orbital_obj
+```
+
+Note what the two normalization steps became: the same `(x - mean) / sd` you would write by hand, with the training means and standard deviations baked in as literals. The model's own equation then refers to `disp` and `wt` as *already normalized*, because by that line of the list they are.
+
+This is the central representation, and it is deliberately boring. It is a data structure every analytical engine already knows how to execute, because it is exactly what a `SELECT` statement is: a set of derived columns, computed row by row, in order. Preprocessing and the model are no longer separate stages, just earlier and later columns.
+
+### Which is why the target can be anything that computes columns
+
+Because the representation assumes so little, it can be rendered into whatever your data lives in. The same three equations above, as SQL:
+
+```{r}
+con <- cars_con()
+cat(orbital_query(orbital_obj, tbl(con, "cars")))
+```
+
+As data.table code:
+
+```{r}
+orbital_dt(orbital_obj)
+```
+
+Or as a plain R function with no dependencies at all, which is the clearest illustration that nothing of tidymodels survives the conversion:
+
+```{r}
+orbital_r_fun(orbital_obj, file = stdout())
+```
+
+The prediction moves to the data instead of the data moving to the prediction, and the runtime that trained the model doesn't have to exist in production.
+
+The flip side is the limitation described in [Pros and cons](pros-cons.qmd): if a model's prediction step *can't* be written as row-wise column arithmetic, it can't be translated. That is the real boundary of what orbital supports, not any particular list of model types.
+
+## Technically
+
+The two packages share the concept and essentially nothing else. They were written independently, against different modeling ecosystems, and they take different routes to the same list of column definitions.
+
+### R: read the fitted objects directly
+
+```
+workflow (recipe + parsnip + tailor)
+  → orbital()          walks each fitted element, extracting equations
+  → orbital object     an ordered, named character vector of expressions
+  → predict() / orbital_sql() / orbital_dt()
+```
+
+The R package inspects fitted tidymodels objects itself. `orbital()` walks the workflow in order: each fitted recipe step contributes the equations for the columns it creates, the parsnip model contributes the prediction equation, and any tailor postprocessor contributes the adjustments that follow. Support is per-object: there is a method for `step_normalize()`, a method for `linear_reg()` with a given engine, and so on. This is why [Supported models](../supported-models.qmd) reads as a list rather than a rule, and why an unsupported step produces a clear error at conversion time.
+
+The resulting orbital object is a named character vector of R expressions, which you can see directly:
+
+```{r}
+unclass(orbital_obj)
+```
+
+That is why printing one is readable and why you can inspect or version it like any other text. Rendering is then handled by existing translation layers: `predict()` on a lazy table hands the expressions to dbplyr, which produces SQL in the dialect of your connection; `orbital_sql()` returns that SQL as text; `orbital_dt()` emits data.table code; Arrow and Spark work through their own dplyr backends. orbital itself writes no SQL dialects.
+
+### Python: go through ONNX, then Ibis
+
+```
+sklearn Pipeline / PyTorch model
+  → parse_pipeline()   convert to ONNX, then translate ops to Ibis
+  → ParsedPipeline     an Ibis expression graph
+  → export_sql()       compiled by sqlglot to your chosen dialect
+```
+
+The Python package uses ONNX as its intermediate representation. `parse_pipeline()` converts the fitted pipeline to an ONNX graph, then translates each ONNX operator into an equivalent [Ibis](https://ibis-project.org/) expression. That means the per-step knowledge lives largely at the ONNX operator level, so anything that converts cleanly to ONNX and maps onto supported operators comes along, including feed-forward PyTorch networks.
+
+You can see the intermediate form. Note that it is a list of *operators* (`Sub`, `Div`, `MatMul`, `Add`), not of named columns:
+
+```{python}
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+COLUMNS = ["disp", "wt"]
+X = cars[COLUMNS]
+
+pipeline = Pipeline([
+    ("scaler", StandardScaler()),
+    ("linear_regression", LinearRegression()),
+])
+_ = pipeline.fit(X, cars["mpg"])
+
+parsed = orbital.parse_pipeline(pipeline, features=guess_datatypes(X))
+print(parsed)
+```
+
+The `FeatureVectorizer` and `CastLike` steps at the top are an ONNX artifact rather than anything you asked for: the named input columns get merged into a single tensor, the arithmetic happens on that tensor, and a `Reshape` puts the result back into a column. orbital inserts them for you.
+
+Because the output is an Ibis expression graph rather than plain text, the final rendering step is a compilation. `export_sql()` asks sqlglot for the dialect you request, which is why the Python side offers a long list of dialects without needing a database connection at hand:
+
+```{python}
+print(orbital.export_sql("cars", parsed, dialect="duckdb"))
+```
+
+The trade-off is that the intermediate form is a graph you traverse rather than a list you can read at a glance. Notice too how little of the operator list survives into the SQL: sqlglot's optimizer folds the chain into a `WITH` clause computing the two normalized columns and one final expression combining them. The tensor bookkeeping disappears entirely.
+
+### Why the difference doesn't leak
+
+Different entry points, different intermediate representations, different rendering layers, and yet both end at a `SELECT` that computes the same predictions from the same data:
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+predict(orbital_obj, cars)$.pred |> head()
+```
+
+## Python
+
+```{python}
+import duckdb
+
+con = duckdb.connect()
+_ = con.register("cars", cars)
+
+con.sql(orbital.export_sql("cars", parsed)).df().head()
+```
+
+:::
+
+Predictions match the original framework's `predict()` to floating-point tolerance in both cases, and here they match each other too.
+
+The *coefficients* in the two SQL statements are not identical, though, and that is worth understanding: `recipes::step_normalize()` divides by the sample standard deviation (dividing by `n - 1`) while scikit-learn's `StandardScaler` divides by the population standard deviation (dividing by `n`). Each model's slope compensates exactly, so the predictions agree. When you compare two implementations, compare predictions, not parameters.
+
+What the difference *does* affect is practical: which frameworks you can convert from, which dialects you can emit, and where you look when something is unsupported. Those are covered in [Supported models](../supported-models.qmd) and [Supported backends](backends.qmd).
+
+## What this buys you
+
+Reading the machinery, a few properties in [Pros and cons](pros-cons.qmd) stop being claims and become consequences.
+
+Prediction needs no modeling framework because the framework's contribution ended at conversion time. The object is small because the arithmetic is all that survived. The output is auditable because a list of column definitions is short enough to read. Tree ensembles produce enormous SQL because a tree's arithmetic is nested `CASE WHEN` branches and an ensemble sums many of them, which is the whole subject of [SQL expression sizes](sql-size.qmd). And nothing validates your input columns, because a `SELECT` statement has no place to put a check.
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

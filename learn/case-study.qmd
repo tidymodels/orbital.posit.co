@@ -1,0 +1,203 @@
+---
+title: "Case study: house prices in a database"
+description: >
+  An end-to-end walkthrough: train a model with preprocessing, convert it,
+  verify it, deploy it as a view, and use the predictions inside a larger query.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+library(tidymodels)
+tidymodels_prefer()
+```
+
+Every other page here isolates one idea. This one runs the whole path once, on data with the kind of mess real data has: categorical predictors, a skewed outcome, and more columns than you want in a model. The point of the exercise is the last section, where the predictions get used in a query that a model server could not have answered as easily.
+
+We'll predict the sale price of houses in Ames, Iowa.
+
+## Train
+
+```{r}
+data(ames, package = "modeldata")
+
+ames <- ames |>
+  mutate(Sale_Price = log10(Sale_Price))
+
+set.seed(1234)
+split <- initial_split(ames, prop = 0.8, strata = Sale_Price)
+ames_train <- training(split)
+ames_test <- testing(split)
+
+dim(ames_train)
+```
+
+The recipe does three things that are worth noticing, because all three have to survive the trip into SQL: it collapses rare neighbourhoods into an `other` level, dummy-encodes the categorical predictors, and normalizes everything numeric.
+
+```{r}
+ames_rec <- recipe(
+  Sale_Price ~ Gr_Liv_Area + Year_Built + Total_Bsmt_SF +
+    Bldg_Type + Neighborhood,
+  data = ames_train
+) |>
+  step_other(Neighborhood, threshold = 0.05) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+ames_fit <- fit(workflow(ames_rec, linear_reg()), data = ames_train)
+
+rmse_vec(ames_test$Sale_Price, predict(ames_fit, ames_test)$.pred)
+```
+
+An RMSE of about 0.07 on a log10 scale is roughly a 17% typical error in dollars. Good enough to deploy for the sake of the example.
+
+## Convert
+
+```{r}
+ames_orbital <- orbital(ames_fit)
+
+length(ames_orbital)
+```
+
+Twenty-nine equations, one per derived column plus the prediction. The dummy variables are the bulk of them, and they are exactly the equality comparisons you would write by hand:
+
+```{r}
+head(names(ames_orbital), 12)
+```
+
+```{r}
+unclass(ames_orbital)[["Bldg_Type_TwoFmCon"]]
+```
+
+Note how `step_other()` came through: it became a membership test, so the "which neighbourhoods were rare at training time" decision is frozen into the query rather than recomputed from whatever data the query sees.
+
+```{r}
+unclass(ames_orbital)[["Neighborhood"]]
+```
+
+That is the whole model:
+
+```{r}
+sum(nchar(ames_orbital))
+```
+
+Under 3 KB of text, versus a fitted workflow that carries the training data around:
+
+```{r}
+c(
+  workflow = lobstr::obj_size(ames_fit),
+  orbital = lobstr::obj_size(ames_orbital)
+)
+```
+
+## Verify before deploying
+
+This is the step to not skip. The converted model should agree with the framework on data neither of them was fit on:
+
+```{r}
+framework <- predict(ames_fit, ames_test)$.pred
+converted <- predict(ames_orbital, ames_test)$.pred
+
+all.equal(framework, converted)
+max(abs(framework - converted))
+```
+
+Agreement to the last few bits. If this check fails, stop: something about the pipeline didn't translate the way you assumed, and the database will not tell you.
+
+## Deploy
+
+Put the test set in a database, standing in for the table of houses you actually want scored:
+
+```{r}
+con <- dbConnect(duckdb(dbdir = ":memory:", shared_home = FALSE))
+dbWriteTable(con, "homes", ames_test)
+
+homes <- tbl(con, "homes")
+```
+
+Render the prediction query and deploy it as a view:
+
+```{r}
+pred_sql <- orbital_query(ames_orbital, homes)
+
+nchar(pred_sql)
+```
+
+8 KB of SQL, most of it the normalization arithmetic. It is not pretty, but nothing has to read it:
+
+```{r}
+invisible(dbExecute(con, paste(
+  "CREATE OR REPLACE VIEW home_predictions AS",
+  "SELECT * FROM (", pred_sql, ")"
+)))
+
+dbGetQuery(con, "SELECT * FROM home_predictions LIMIT 5")
+```
+
+That view only returns `.pred`, which is rarely what you want. Join the predictions back to the identifying and outcome columns so they can be evaluated. The generated query preserves row order, so a `row_number()` on each side is enough to line them up:
+
+```{r}
+invisible(dbExecute(con, paste(
+  "CREATE OR REPLACE VIEW home_predictions AS",
+  "SELECT h.Neighborhood, h.Gr_Liv_Area, h.Sale_Price,",
+  "       p.\".pred\" AS pred_log_price,",
+  "       pow(10, p.\".pred\") AS pred_price",
+  "FROM (SELECT *, row_number() OVER () AS rn FROM homes) h",
+  "JOIN (SELECT *, row_number() OVER () AS rn FROM (", pred_sql, ")) p",
+  "USING (rn)"
+)))
+
+dbGetQuery(con, "SELECT * FROM home_predictions LIMIT 5")
+```
+
+## Use the predictions in a real query
+
+Here is the payoff. Because the model is part of the database, predictions compose with everything else SQL can do. Which neighbourhoods does the model systematically under- or over-value?
+
+```{r}
+dbGetQuery(con, "
+  SELECT
+    Neighborhood,
+    count(*)                                        AS n,
+    round(avg(pow(10, Sale_Price)))                 AS avg_actual,
+    round(avg(pred_price))                          AS avg_predicted,
+    round(avg(pred_price - pow(10, Sale_Price)))    AS avg_error
+  FROM home_predictions
+  GROUP BY Neighborhood
+  HAVING count(*) >= 15
+  ORDER BY avg_error
+  LIMIT 8
+")
+```
+
+Note what just happened. That is a grouped aggregation over model predictions, computed in one pass, with no data leaving the database and no R or Python involved in the arithmetic. Through a model server, the same question means pulling every row out, scoring it, pushing the scores back, and then aggregating.
+
+The same applies to filtering on a prediction, which a server can't do at all without scoring everything first:
+
+```{r}
+dbGetQuery(con, "
+  SELECT Neighborhood, Gr_Liv_Area,
+         round(pow(10, Sale_Price)) AS actual,
+         round(pred_price)          AS predicted
+  FROM home_predictions
+  WHERE pred_price > 300000
+  ORDER BY pred_price DESC
+  LIMIT 5
+")
+```
+
+## What this would take to run for real
+
+The pieces that are missing from the walkthrough above, all covered elsewhere:
+
+- **Data validation** upstream of the table, since the query has none. See [Pros and cons](pros-cons.qmd).
+- **A version stamp** on the view so predictions are traceable to a model. See [Updating a deployed model](model-updates.qmd).
+- **A decision between a view and a table**, which comes down to how often the data changes against how often it is queried. See [Database deployment](database-deployment.qmd).
+- **A CI check** that the converted model still matches the framework, which is the `all.equal()` above, run automatically.
+
+What it would *not* take: a server, a container, a runtime, or a scheduled process to keep any of it alive.
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

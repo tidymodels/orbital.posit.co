@@ -1,0 +1,12 @@
+---
+title: "Page not found"
+toc: false
+---
+
+That page doesn't exist, or it moved.
+
+- [Get started](get-started.qmd) if you're new to orbital.
+- [All articles](learn/index.qmd) for everything on this site.
+- [Supported models](supported-models.qmd) to check whether your model can be converted.
+
+Looking for function documentation? It lives with the packages: [R reference](https://orbital.tidymodels.org/reference/index.html), [Python reference](https://posit-dev.github.io/orbital/apiref/).

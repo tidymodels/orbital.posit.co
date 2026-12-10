@@ -1,0 +1,213 @@
+---
+title: "Troubleshooting"
+description: >
+  What the common orbital errors mean, and what to do about them, with each
+  error reproduced rather than paraphrased.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+library(tidymodels)
+tidymodels_prefer()
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import Pipeline
+```
+
+Every error on this page is produced by running the code shown, so what you see is what you will see.
+
+## "A model of class \<x\> is not supported"
+
+The most common one. `orbital()` dispatches on the fitted model object, and if there's no method, it stops immediately:
+
+```{r}
+#| error: true
+knn_fit <- fit(
+  workflow(mpg ~ disp + wt, nearest_neighbor(mode = "regression")),
+  data = cars
+)
+
+orbital(knn_fit)
+```
+
+**What to do.** Check whether the limitation is fundamental or just unimplemented. Nearest-neighbour prediction requires the training data at prediction time, so no amount of work makes it a `SELECT`; the same goes for SVMs with nonlinear kernels and Gaussian processes. If your model *is* row-wise arithmetic and still isn't supported, that's a feature request worth filing ([R](https://github.com/tidymodels/orbital/issues), [Python](https://github.com/posit-dev/orbital/issues)).
+
+Failing early like this is the good case. You find out at conversion time, on your laptop, rather than from a database.
+
+## "The recipe step \<x\> is not supported"
+
+Same idea, one level down. Support is per-step, and some steps you might expect to work don't:
+
+```{r}
+#| error: true
+spline_rec <- recipe(mpg ~ disp + wt, data = cars) |>
+  step_ns(disp, deg_free = 3)
+
+spline_fit <- fit(workflow(spline_rec, linear_reg()), data = cars)
+orbital(spline_fit)
+```
+
+**What to do.** Often another step gets you the same modelling idea in supported territory. A natural spline is not supported, but a polynomial expansion computed with plain arithmetic is:
+
+```{r}
+poly_rec <- recipe(mpg ~ disp + wt, data = cars) |>
+  step_mutate(disp2 = disp^2, disp3 = disp^3)
+
+fit(workflow(poly_rec, linear_reg()), data = cars) |>
+  orbital()
+```
+
+`step_mutate()` is a useful escape hatch generally: anything you can write as a dplyr expression, orbital can carry through, because that is already the target representation.
+
+## Predictions differ from the framework's
+
+If converted predictions don't match `predict()`, check these in order.
+
+**Are you comparing the right things?** Coefficients can legitimately differ between implementations of the same model while predictions agree. `recipes::step_normalize()` divides by the sample standard deviation and scikit-learn's `StandardScaler` by the population one, so their normalized slopes differ and the predictions don't:
+
+```{r}
+rec_spec <- recipe(mpg ~ disp + wt, data = cars) |>
+  step_normalize(all_numeric_predictors())
+wf_fit <- fit(workflow(rec_spec, linear_reg()), data = cars)
+
+all.equal(
+  predict(wf_fit, cars)$.pred,
+  predict(orbital(wf_fit), cars)$.pred
+)
+```
+
+Compare predictions, not parameters.
+
+**Is the difference just floating point?** Reassociated arithmetic gives answers that differ in the last bits. `all.equal()` and `np.allclose()` account for that; `identical()` and `==` do not:
+
+```{r}
+orig <- predict(wf_fit, cars)$.pred
+conv <- predict(orbital(wf_fit), cars)$.pred
+
+identical(orig, conv)
+all.equal(orig, conv)
+max(abs(orig - conv))
+```
+
+**Are the input columns what you think?** This is the real cause most of the time, and it produces differences far larger than floating point. Generated SQL does no validation:
+
+```{r}
+wrong_units <- transform(cars, wt = wt * 1000)
+
+head(predict(orbital(wf_fit), wrong_units)$.pred, 3)
+```
+
+No error, no warning, nonsense predictions. Compare against a held-out set of known-good predictions as a deployment test.
+
+## Python: "Translation for \<op\> not implemented"
+
+The Python package translates ONNX operators, so an unsupported model surfaces as a missing *operator* rather than a missing model. A support vector machine with a nonlinear kernel is the clearest example:
+
+```{python}
+#| error: true
+from sklearn.svm import SVR
+
+X = cars[["disp", "wt"]]
+
+svm = Pipeline([("svr", SVR())])
+_ = svm.fit(X, cars["mpg"])
+
+parsed_svm = orbital.parse_pipeline(svm, features=guess_datatypes(X))
+orbital.export_sql("cars", parsed_svm, dialect="duckdb")
+```
+
+Nearest neighbours fails the same way, with a different operator, because prediction needs a loop over the training data:
+
+```{python}
+#| error: true
+from sklearn.neighbors import KNeighborsRegressor
+
+knn = Pipeline([("knn", KNeighborsRegressor(n_neighbors=3))])
+_ = knn.fit(X, cars["mpg"])
+
+parsed_knn = orbital.parse_pipeline(knn, features=guess_datatypes(X))
+orbital.export_sql("cars", parsed_knn, dialect="duckdb")
+```
+
+**What to do.** Note where the error arrives: `parse_pipeline()` succeeded and `export_sql()` failed, so the model converted to ONNX fine and translation is what has no rule. If the operator is something arithmetic that just hasn't been implemented, that's worth filing. If it's `SVMRegressor` or `Scan`, the model genuinely doesn't fit the framework, and the fix is a different model.
+
+The operator name is the useful part of the message when searching the issue tracker, not the model name.
+
+## Python: don't install the `orbitalml` package
+
+`orbitalml` on PyPI is a transitional proxy that pins orbital 0.2.2, several releases behind. Installing it gets you a version that fails on current sqlglot, protobuf, and scikit-learn, with errors that point nowhere near the cause: `'str' object has no attribute 'copy'` from sqlglot's optimizer, or `Field onnx.AttributeProto.ints: Expected an int, got a boolean` wrapped in `Unable to create node 'TreeEnsembleRegressor'`, which makes every tree-based model fail while linear models keep working.
+
+Install `orbital` and check what you got:
+
+```{python}
+import importlib.metadata
+
+importlib.metadata.version("orbital")
+```
+
+Version 0.2.2 also required a column-merging step (a `ColumnTransformer`) in every pipeline, and could not convert binary logistic regression. Both work in current versions, so if you find advice about either, check the version it was written against.
+
+## Database: expression depth or query size limits
+
+Large tree ensembles generate very large, deeply nested SQL. Databases push back in a few ways: "parser stack overflow", "maximum expression depth exceeded", or a query that simply takes far too long to plan.
+
+**What to do.** `separate_trees = TRUE` restructures the query so no single expression is enormous. In R it's an argument to `orbital()`:
+
+```{r}
+set.seed(1234)
+sim <- modeldata::sim_regression(300)
+
+bt_spec <- boost_tree(trees = 25, tree_depth = 4) |>
+  set_engine("xgboost") |>
+  set_mode("regression")
+bt_fit <- fit(workflow(outcome ~ ., bt_spec), data = sim)
+
+c(
+  default = max(nchar(orbital(bt_fit))),
+  separate_trees = max(nchar(orbital(bt_fit, separate_trees = TRUE)))
+)
+```
+
+In Python it's an argument to `export_sql()`:
+
+```{python}
+#| eval: false
+orbital.export_sql("cars", parsed, dialect="duckdb", separate_trees=True)
+```
+
+Beyond that, use fewer or shallower trees. [SQL expression sizes](sql-size.qmd) covers the trade-off, and [Parallel tree evaluation](separate-trees.qmd) covers `separate_trees` in detail.
+
+## `orbital_sql()` output won't run
+
+`orbital_sql()` returns one SQL fragment per equation, not a statement:
+
+```{r}
+con <- cars_con()
+
+orbital_sql(orbital(wf_fit), con)
+```
+
+Pasting those after `CREATE VIEW ... AS` produces a syntax error. For a complete statement, render the query that `predict()` builds:
+
+```{r}
+dbplyr::sql_render(predict(orbital(wf_fit), tbl(con, "cars")))
+```
+
+## Still stuck
+
+- Check the authoritative support lists: [R](https://orbital.tidymodels.org/articles/supported-models.html), [Python](https://posit-dev.github.io/orbital/apiref/).
+- Reduce to the smallest pipeline that fails. Because conversion is per-step, removing steps one at a time finds the culprit quickly.
+- File an issue with that minimal example: [R](https://github.com/tidymodels/orbital/issues), [Python](https://github.com/posit-dev/orbital/issues).
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

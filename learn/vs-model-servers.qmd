@@ -1,0 +1,113 @@
+---
+title: "orbital and model servers"
+description: >
+  How converting a model to SQL compares to deploying it behind an API with
+  vetiver, plumber, or FastAPI, and when each one is the right choice.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+library(tidymodels)
+tidymodels_prefer()
+```
+
+The usual way to put a model into production is to wrap it in a service: [vetiver](https://vetiver.rstudio.com) or plumber in R, FastAPI or MLflow in Python. A client sends a row, the service runs the real `predict()` inside a real R or Python process, and returns a number.
+
+orbital does something different in kind, not in degree. It doesn't move the model closer to the data; it converts the model into something the data's own engine can execute. Understanding what that swaps out for what is the point of this page.
+
+## The shapes are different
+
+A model server:
+
+```
+client → HTTP request → service (R/Python + model object) → prediction
+                              ↑
+                        needs data sent to it
+```
+
+orbital:
+
+```
+converted model → SQL text → database (already holds the data) → predictions
+```
+
+The consequence is that most of the operational questions change rather than get easier. There is no service to keep running, no container image to rebuild, no endpoint to authenticate, no autoscaling. In exchange, there is a query someone has to deploy, no request logging unless you build it, and no place to put input validation.
+
+## What each one is good at
+
+| | Model server (vetiver, plumber, FastAPI) | orbital |
+|---|---|---|
+| Runtime in production | R or Python process | none, just the database |
+| Any model works | yes | only row-wise arithmetic |
+| Input validation | yes, with clear errors | none |
+| Latency for one row | a network round trip | a query |
+| Throughput on a billion rows | data has to move to the service | the database does it in place |
+| Monitoring, logging, versioning | built into the tooling | you build it |
+| Auditable by a non-programmer | not really | yes, it's a `SELECT` |
+| Data leaves its home | yes | no |
+| Dependency surface to secure | the whole modelling stack | none |
+
+The two rows that most often decide it are the third and the fifth.
+
+## Input validation is the real trade
+
+This is worth being concrete about, because it is the most common unpleasant surprise. A vetiver endpoint validates its input using the model's own `hardhat` blueprint, so a missing column is an error:
+
+```{r}
+#| error: true
+wf_fit <- fit(workflow(mpg ~ disp + wt, linear_reg()), data = cars)
+
+predict(wf_fit, cars[c("disp")])
+```
+
+The converted model has nowhere to put that check. A `SELECT` computing `wt * -3.35` against a column holding pounds instead of thousands of pounds is a perfectly valid query:
+
+```{r}
+orbital_obj <- orbital(wf_fit)
+wrong_units <- transform(cars, wt = wt * 1000)
+
+head(predict(orbital_obj, wrong_units)$.pred, 3)
+```
+
+If you go the orbital route, validation moves upstream, into the pipeline that loads the table or into database constraints. That is often where it belonged anyway, but it does have to happen somewhere.
+
+## Batch versus request
+
+Scoring a large table is where the difference is starkest. A model server has to receive the rows, which means moving them out of the database, over a network, into a process, and the predictions back again. orbital sends the model to the data instead: the model is a few hundred characters of text, and the rows never move.
+
+```{r}
+con <- cars_con()
+
+nchar(orbital_query(orbital_obj, tbl(con, "cars")))
+```
+
+That is the entire payload. For single-row, low-latency requests the calculus flips: a warm HTTP endpoint answers in milliseconds, and issuing a query per request adds a connection and a planner to the path.
+
+## They compose
+
+These are not mutually exclusive, and the combination is often the right answer.
+
+Train with tidymodels or scikit-learn. Use vetiver for the interactive, low-volume, arbitrary-model cases where you want validation and monitoring. Use orbital for the nightly batch scoring of the big table, where the model is simple enough to translate and moving the data is the expensive part. The same fitted workflow can feed both, so this is not a fork in the road you have to commit to at training time.
+
+A useful pattern: keep vetiver as the reference implementation and treat the orbital query as a cache that must agree with it. The check is cheap, and it is exactly the test you want in CI:
+
+```{r}
+reference <- predict(wf_fit, cars)$.pred
+in_database <- predict(orbital_obj, cars)$.pred
+
+all.equal(reference, in_database)
+```
+
+## When not to use orbital
+
+- Your model isn't supported and can't be swapped for one that is. See [Supported models](../supported-models.qmd).
+- You need per-request input validation and clear errors for a caller you don't control.
+- You need request-level monitoring, logging, and drift detection out of the box.
+- Your data isn't in a database or another engine orbital can target. See [Supported backends](backends.qmd).
+- The generated SQL exceeds what your database will accept, and shrinking the model costs too much accuracy. See [SQL expression sizes](sql-size.qmd).
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

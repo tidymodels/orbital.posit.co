@@ -1,0 +1,128 @@
+---
+title: "Pros and cons"
+description: >
+  Weigh the benefits and limitations of using orbital for prediction to
+  determine if it's right for your use case.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+
+rec_spec <- recipe(mpg ~ disp + wt, data = cars) |>
+  step_normalize(all_numeric_predictors())
+wf_fit <- fit(workflow(rec_spec, linear_reg()), data = cars)
+orbital_obj <- orbital(wf_fit)
+```
+
+orbital isn't a magic bullet and comes with pros and cons. This page helps you determine if it is right for your task. All of these bullets answer the question "Why should I use orbital instead of predicting with my modeling framework directly?"
+
+## Pros
+
+### Prediction in databases
+
+Predictions run directly in databases such as DuckDB, PostgreSQL, Snowflake, BigQuery, Spark, and SQLite, as well as Arrow and data.table on the R side. The data never leaves the database. See [Supported backends](backends.qmd).
+
+### Fewer dependencies
+
+Predicting with the original model requires the full modeling stack: tidymodels packages plus the engine package in R, or scikit-learn/PyTorch and their dependencies in Python. Once converted, prediction needs only the generated SQL, and nothing else.
+
+You can see the size of what you are dropping. These are the packages that have to be installed to call `predict()` on the fitted workflow:
+
+```{r}
+deps <- unique(unlist(
+  tools::package_dependencies(
+    c("workflows", "parsnip", "recipes"),
+    db = installed.packages(),
+    recursive = TRUE
+  )
+))
+length(deps)
+```
+
+Against that, the entire converted model is this much text:
+
+```{r}
+sum(nchar(orbital_obj))
+```
+
+Production environments become dramatically smaller and easier to audit.
+
+### Smaller objects
+
+The converted object stores only what is needed for prediction, so it has a much smaller memory footprint than the original fitted model, which carries training data, diagnostics, and framework internals:
+
+```{r}
+c(
+  workflow = lobstr::obj_size(wf_fit),
+  orbital = lobstr::obj_size(orbital_obj)
+)
+```
+
+### Auditable, portable code
+
+The output is plain SQL (or plain expressions). You can read it, review it, version it, and run it anywhere the dialect is supported, with no runtime attached:
+
+```{r}
+orbital_obj
+```
+
+There is no hidden state in that: every number in it came from training, and nothing else is consulted at prediction time.
+
+## Cons
+
+### Not all models are supported
+
+The main limitation for most people is that their model or preprocessing step isn't supported. Unsupported pieces fail at conversion time rather than silently producing wrong answers:
+
+```{r}
+#| error: true
+knn_fit <- fit(
+  workflow(mpg ~ disp + wt, nearest_neighbor(mode = "regression")),
+  data = cars
+)
+
+orbital(knn_fit)
+```
+
+Sometimes a slightly different model or an adjusted preprocessing pipeline gets you back in supported territory. Some model families fundamentally don't fit this framework: predictions must be expressible as SQL-compatible operations. See [Supported models](../supported-models.qmd) and [Troubleshooting](troubleshooting.qmd), and file an issue ([R](https://github.com/tidymodels/orbital/issues), [Python](https://github.com/posit-dev/orbital/issues)) if you think something could be supported.
+
+### No input checking
+
+The original frameworks provide extensive input checking and helpful errors. A fitted workflow will tell you when a column is missing:
+
+```{r}
+#| error: true
+predict(wf_fit, cars[c("disp")])
+```
+
+Generated SQL does none of that. It is up to you to make sure prediction data has the right columns and types. Worse, some mistakes don't error at all: the equations are arithmetic, so anything numeric-looking will be happily computed.
+
+```{r}
+wrong_units <- cars
+wrong_units$wt <- wrong_units$wt * 1000  # pounds instead of 1000s of pounds
+
+head(predict(orbital_obj, wrong_units)$.pred)
+```
+
+No warning, no error, and predictions that are nonsense. Validate upstream of the query.
+
+### Prediction speed isn't guaranteed to be faster
+
+Predictions will generally be fast, but not necessarily faster than the original implementation, which may use optimized linear algebra where the generated code works column by column. The win is where the prediction runs, not raw speed.
+
+### Type fidelity has limits
+
+Care is taken to maintain variable types, but categorical types are a known weak spot: factors in R become character comparisons, especially in databases where factors don't exist. The equations compare against the level *labels* as strings:
+
+```{r}
+cars_fct <- transform(cars, cyl = factor(cyl))
+
+rec_fct <- recipe(mpg ~ cyl + wt, data = cars_fct) |>
+  step_dummy(cyl)
+
+fit(workflow(rec_fct, linear_reg()), data = cars_fct) |>
+  orbital()
+```
+
+That works, but it means the burden of getting the levels right at prediction time is on you: a value that was never a level in training silently falls through every comparison instead of raising the "new level" error the recipe would have given you.

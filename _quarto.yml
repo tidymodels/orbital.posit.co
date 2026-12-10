@@ -1,0 +1,71 @@
+project:
+  type: website
+  execute-dir: project
+  render:
+    - "*.qmd"
+    - "learn/*.qmd"
+
+execute:
+  freeze: auto
+  warning: false
+  message: false
+
+website:
+  title: "orbital"
+  description: "Turn fitted models into SQL and run predictions right in your database"
+  site-url: https://orbital.posit.co
+  navbar:
+    left:
+      - href: get-started.qmd
+        text: Get started
+      - text: Learn more
+        menu:
+          - href: learn/index.qmd
+            text: All articles
+          - text: "---"
+          - learn/how-it-works.qmd
+          - learn/pros-cons.qmd
+          - learn/vs-model-servers.qmd
+          - text: "---"
+          - learn/classification.qmd
+          - learn/postprocessing.qmd
+          - learn/backends.qmd
+          - text: "---"
+          - learn/database-deployment.qmd
+          - learn/model-updates.qmd
+          - learn/case-study.qmd
+          - text: "---"
+          - learn/sql-size.qmd
+          - learn/separate-trees.qmd
+          - learn/troubleshooting.qmd
+      - href: supported-models.qmd
+        text: Supported models
+      - text: Reference
+        menu:
+          - text: R function reference
+            href: https://orbital.tidymodels.org/reference/index.html
+          - text: Python API reference
+            href: https://posit-dev.github.io/orbital/apiref/
+    right:
+      - icon: github
+        menu:
+          - text: orbital (R)
+            href: https://github.com/tidymodels/orbital
+          - text: orbital (Python)
+            href: https://github.com/posit-dev/orbital
+  page-footer:
+    left: "Built with [Quarto](https://quarto.org). All code on this site is executed at render time."
+    right:
+      - text: "orbital (R)"
+        href: https://orbital.tidymodels.org
+      - text: "orbital (Python)"
+        href: https://posit-dev.github.io/orbital/
+
+format:
+  html:
+    theme: cosmo
+    css: styles.css
+    highlight-style: github
+    toc: true
+    code-copy: true
+    code-overflow: wrap

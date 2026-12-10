@@ -1,0 +1,199 @@
+---
+title: "Database deployment"
+description: >
+  Deploy orbital predictions to a database by creating tables or views,
+  with guidance on when to use each approach.
+---
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+```{python}
+#| include: false
+exec(open("_common.py").read())
+```
+
+Once you've converted a model with orbital, you can deploy it to a database by creating a TABLE or VIEW from the prediction query. Both approaches use the same underlying SQL, but they have different tradeoffs:
+
+- **Tables** store pre-computed predictions. They're fast to query and work well for large datasets or complex models. The tradeoff is that predictions become stale when data changes, so you'll need a scheduled job to refresh them.
+
+- **Views** compute predictions on-the-fly each time they're queried. Predictions are always fresh, but query performance depends on model complexity and data size. Views are useful for prototyping, smaller datasets, or when you need real-time predictions.
+
+We'll use DuckDB as the example database since it runs in-memory and requires no setup, and every chunk below really runs. The same pattern works with PostgreSQL, Snowflake, SQL Server, Spark, and others.
+
+## Generate the prediction SQL
+
+Both approaches need one thing first: a complete, runnable `SELECT` statement.
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+library(orbital)
+library(tidymodels)
+library(DBI)
+library(duckdb)
+
+rec_spec <- recipe(mpg ~ disp + wt + hp, data = cars) |>
+  step_normalize(all_numeric_predictors())
+
+wf_fit <- fit(workflow(rec_spec, linear_reg()), data = cars)
+orbital_obj <- orbital(wf_fit)
+
+con <- dbConnect(duckdb(dbdir = ":memory:"))
+dbWriteTable(con, "cars", cars)
+```
+
+Watch out here. `orbital_sql()` returns one SQL fragment *per equation*, not a statement you can run:
+
+```{r}
+orbital_sql(orbital_obj, con)
+```
+
+Those are the pieces a `SELECT` list is built from. To get the whole statement, render the lazy query that `predict()` builds:
+
+```{r}
+pred_sql <- dbplyr::sql_render(predict(orbital_obj, tbl(con, "cars")))
+pred_sql
+```
+
+## Python
+
+```{python}
+import duckdb
+import orbital
+from orbital.types import guess_datatypes
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+COLUMNS = ["disp", "wt", "hp"]
+X = cars[COLUMNS]
+
+pipeline = Pipeline([
+    ("scaler", StandardScaler()),
+    ("linear_regression", LinearRegression()),
+])
+_ = pipeline.fit(X, cars["mpg"])
+
+parsed = orbital.parse_pipeline(pipeline, features=guess_datatypes(X))
+
+pred_sql = orbital.export_sql("cars", parsed, dialect="duckdb")
+print(pred_sql)
+```
+
+`export_sql()` already returns a complete statement, so there is no extra step. Set up the database:
+
+```{python}
+con = duckdb.connect()
+_ = con.register("cars_df", cars)
+_ = con.execute("CREATE TABLE cars AS SELECT * FROM cars_df")
+```
+
+:::
+
+## Create a view (always fresh)
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+dbExecute(con, paste("CREATE VIEW predictions AS", pred_sql))
+
+dbGetQuery(con, "SELECT * FROM predictions LIMIT 5")
+```
+
+## Python
+
+```{python}
+_ = con.execute(f"CREATE VIEW predictions AS {pred_sql}")
+
+con.sql("SELECT * FROM predictions LIMIT 5").df()
+```
+
+:::
+
+Every query against the view recomputes predictions from the current data.
+
+## Create a table (fast, needs refreshing)
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+dbExecute(con, paste("CREATE TABLE predictions_tbl AS", pred_sql))
+
+dbGetQuery(con, "SELECT * FROM predictions_tbl LIMIT 5")
+```
+
+## Python
+
+```{python}
+_ = con.execute(f"CREATE TABLE predictions_tbl AS {pred_sql}")
+
+con.sql("SELECT * FROM predictions_tbl LIMIT 5").df()
+```
+
+:::
+
+The two agree right now. Refresh on a schedule (cron, Airflow, or your database's scheduled tasks) by dropping and recreating the table, or with `CREATE OR REPLACE TABLE` where the database supports it.
+
+## Watching a table go stale
+
+The difference between the two is easiest to see by changing the underlying data. Suppose every car gains 10% in weight:
+
+::: {.panel-tabset group="language"}
+
+## R
+
+```{r}
+dbExecute(con, "UPDATE cars SET wt = wt * 1.10")
+
+dbGetQuery(con, "
+  SELECT v.\".pred\" AS view_pred, t.\".pred\" AS table_pred
+  FROM (SELECT *, row_number() OVER () AS i FROM predictions) v
+  JOIN (SELECT *, row_number() OVER () AS i FROM predictions_tbl) t
+  USING (i)
+  LIMIT 5
+")
+```
+
+## Python
+
+```{python}
+_ = con.execute("UPDATE cars SET wt = wt * 1.10")
+
+con.sql("""
+  SELECT v.variable AS view_pred, t.variable AS table_pred
+  FROM (SELECT *, row_number() OVER () AS i FROM predictions) v
+  JOIN (SELECT *, row_number() OVER () AS i FROM predictions_tbl) t
+  USING (i)
+  LIMIT 5
+""").df()
+```
+
+:::
+
+The view moved, the table didn't. Nothing errored and nothing warned, which is the real risk with the table approach: stale predictions look exactly like fresh ones.
+
+## Choosing between them
+
+| | View | Table |
+|---|---|---|
+| Freshness | Always current | Stale until refreshed |
+| Query speed | Recomputes each time | Pre-computed, fast |
+| Best for | Prototyping, real-time needs, small data | Large data, complex models, dashboards |
+
+A useful middle path is a table plus a freshness column: add `current_timestamp AS predicted_at` to the query so consumers can see how old a prediction is. See [Updating a deployed model](model-updates.qmd) for handling the other kind of staleness, when the *model* rather than the data is what changed.
+
+For large tree ensembles, also consider the [`separate_trees` option](separate-trees.qmd) so the query stays within database expression limits.
+
+```{r}
+#| include: false
+DBI::dbDisconnect(con)
+```

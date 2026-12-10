@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "orbital-site",
+      "runtimeExecutable": "quarto",
+      "runtimeArgs": ["preview", "/Users/emilhvitfeldt/Github/orbital.posit.co", "--port", "4321", "--no-browser"],
+      "port": 4321
+    }
+  ]
+}
